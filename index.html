@@ -647,79 +647,140 @@ h1{font-size:clamp(34px,7vw,66px);line-height:1.12;margin:12px 0 10px;
     }
   }
 
-  // 背景音乐：开场保持安静，进入主页时尝试自动播放。
+  // 背景音乐：欢迎界面只预加载，进入主页后再播放。
   const MUSIC_URL = new URL("/qhyby-love-room/gem-only.mp3", location.origin).href;
-  const bgAudio = new Audio(MUSIC_URL);
+  const bgAudio = new Audio();
+  bgAudio.preload = "auto";
   bgAudio.loop = true;
-  bgAudio.preload = "none";
   bgAudio.volume = 0.7;
+  bgAudio.src = MUSIC_URL;
 
   let mainEntered = false;
   let autoMusicPending = true;
+  let musicRequestInFlight = false;
+  let musicStarted = false;
+  let musicBuffering = false;
 
-  async function playMainMusic() {
-    if (!mainEntered || !autoMusicPending) return;
-    try {
-      await bgAudio.play();
-      autoMusicPending = false;
-      $("musicBtn").textContent = bgAudio.paused ? "♫ 开启音乐" : "♫ 关闭音乐";
-    } catch (err) {
-      // 自动播放被浏览器限制时，等待主页上的下一次用户操作。
-      console.debug("QHYBY autoplay pending:", err?.name);
+  function renderMusicButton() {
+    const btn = $("musicBtn");
+    if (musicRequestInFlight) {
+      btn.textContent = "♫ 音乐加载中…";
+    } else if (musicStarted && !bgAudio.paused) {
+      btn.textContent = musicBuffering ? "♫ 缓冲中 · 可关闭" : "♫ 关闭音乐";
+    } else {
+      btn.textContent = "♫ 开启音乐";
     }
+  }
+
+  // 所有播放入口共享同一个请求锁；等待 play() 完成时不调用 pause()/load()。
+  async function requestMusicPlay(manual = false) {
+    if (!mainEntered || musicRequestInFlight) return;
+    if (musicStarted && !bgAudio.paused) return;
+    musicRequestInFlight = true;
+    musicBuffering = false;
+    renderMusicButton();
+    try {
+      // 必须直接调用，不能先等待网络或定时器，否则可能丢失手机的用户激活权限。
+      await bgAudio.play();
+      musicStarted = !bgAudio.paused;
+      autoMusicPending = false;
+      if (manual && musicStarted) toast("背景音乐已开启 ♡");
+    } catch (err) {
+      musicStarted = false;
+      musicBuffering = false;
+      const reason = err?.name || "未知错误";
+      if (!manual) {
+        // 自动播放受限或被系统中断时，保留下一次真实点击重试的机会。
+        autoMusicPending = reason === "NotAllowedError" || reason === "AbortError";
+      } else if (reason === "NotAllowedError") {
+        toast("浏览器限制了音乐播放，请再次点击音乐按钮。");
+      } else if (reason === "AbortError") {
+        toast("音乐启动被中断，请再次点击播放。");
+      } else if (reason === "NotSupportedError") {
+        toast("音乐文件无法播放，请检查音频地址或格式。");
+      } else {
+        toast("音乐暂时无法播放，请检查网络后重试。");
+      }
+      console.debug("QHYBY music playback:", reason, err);
+    } finally {
+      musicRequestInFlight = false;
+      renderMusicButton();
+    }
+  }
+
+  function playMainMusic() {
+    if (mainEntered && autoMusicPending) requestMusicPlay();
   }
 
   function enterMainPage() {
     if (mainEntered) return;
     mainEntered = true;
     $("splash").classList.add("fade");
-    // 直接在点击事件中调用 play，保留浏览器用户激活权限。
+    // 点击进入时同步发起播放；定时进入时则尝试自动播放。
     playMainMusic();
   }
 
   function retryMainMusic(event) {
-    if (!mainEntered || !autoMusicPending || !event.isTrusted) return;
+    if (!mainEntered || !autoMusicPending || !event.isTrusted || musicRequestInFlight) return;
     if (event.target instanceof Element && event.target.closest("#musicBtn, #enterBtn")) return;
+    if (event.type === "keydown" && (event.repeat || event.key === "Escape")) return;
     playMainMusic();
   }
 
-  async function toggleMusic() {
-    // 用户主动操作音乐按钮后，不再自动启动音乐。
+  function toggleMusic() {
+    if (!mainEntered) return;
+    // 避免自动播放加载中再次点击时，因 paused 已变为 false 而误触暂停。
+    if (musicRequestInFlight) {
+      toast("音乐正在加载，请稍候 ♡");
+      return;
+    }
     autoMusicPending = false;
-    if (!bgAudio.paused) {
+    if (musicStarted && !bgAudio.paused) {
       bgAudio.pause();
-      $("musicBtn").textContent = "♫ 开启音乐";
+      musicStarted = false;
+      musicBuffering = false;
+      renderMusicButton();
       toast("背景音乐已关闭");
       return;
     }
-
-    try {
-      await bgAudio.play();
-      $("musicBtn").textContent = "♫ 关闭音乐";
-      toast("背景音乐已开启 ♡");
-    } catch (err) {
-      $("musicBtn").textContent = "♫ 开启音乐";
-      const reason = err && err.name ? err.name : "未知错误";
-      toast("音乐播放失败：" + reason + "。请检查音乐文件地址和浏览器播放权限。");
-      console.error("QHYBY music playback error:", err, "URL:", MUSIC_URL);
-    }
+    requestMusicPlay(true);
   }
 
+  bgAudio.addEventListener("playing", () => {
+    musicStarted = true;
+    musicBuffering = false;
+    renderMusicButton();
+  });
+  bgAudio.addEventListener("waiting", () => {
+    if (!bgAudio.paused) {
+      musicBuffering = true;
+      renderMusicButton();
+    }
+  });
+  bgAudio.addEventListener("pause", () => {
+    musicStarted = false;
+    musicBuffering = false;
+    renderMusicButton();
+  });
   bgAudio.addEventListener("error", () => {
-    $("musicBtn").textContent = "♫ 开启音乐";
-    const mediaError = bgAudio.error;
-    const code = mediaError ? mediaError.code : 0;
+    const wasPlaying = musicStarted;
+    musicStarted = false;
+    musicBuffering = false;
+    autoMusicPending = false;
+    renderMusicButton();
+    const code = bgAudio.error?.code || 0;
     const descriptions = {
       1: "播放被中止",
       2: "网络读取失败",
       3: "音频解码失败",
-      4: "浏览器不支持该音频格式或文件地址错误"
+      4: "音频格式或文件地址错误"
     };
-    const reason = descriptions[code] || "未知媒体错误";
-    toast("音乐文件加载失败：" + reason + "（代码 " + code + "）");
-    console.error("QHYBY audio element error:", mediaError, "URL:", MUSIC_URL);
+    // 不在欢迎界面弹出音乐提示，也不和 play() 的异常提示重复。
+    if (mainEntered && wasPlaying && !musicRequestInFlight) {
+      toast("音乐中断：" + (descriptions[code] || "未知媒体错误") + "，请检查网络。");
+    }
+    console.error("QHYBY audio element error:", bgAudio.error, "URL:", MUSIC_URL);
   });
-
 
   // Fireworks canvas
   const canvas=$("sky"),ctx=canvas.getContext("2d");let W=0,H=0,particles=[];
