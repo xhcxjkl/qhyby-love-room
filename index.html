@@ -410,46 +410,214 @@ h1{font-size:clamp(34px,7vw,66px);line-height:1.12;margin:12px 0 10px;
     }
   }
 
-  async function authenticateAdmin(token) {
-    if (!/^[a-fA-F0-9]{64}$/.test(token)) { toast("管理员密钥格式不正确"); return; }
-    sessionStorage.setItem(ADMIN_STORAGE_KEY,token);
-    $("adminLogin").classList.add("hidden");
-    $("adminTools").classList.remove("hidden");
-    renderAdminForm();
+
+  // 从 Supabase 读取最新礼物模板
+  async function fetchAdminGifts(token) {
+    const data = await rpc("get_admin_gifts", {
+      p_admin_token: token
+    });
+
+    if (!currentState?.couple_id ||
+        data?.couple_id !== currentState.couple_id) {
+      throw new Error("管理员密钥与当前礼物屋不匹配");
+    }
+
+    const gifts = data.gifts;
+
+    if (!Array.isArray(gifts) ||
+        gifts.length !== 7 ||
+        ![1,2,3,4,5,6,7].every(
+          slot => gifts.some(g => Number(g.slot) === slot)
+        )) {
+      throw new Error("云端礼物数据不完整");
+    }
+
+    return gifts;
   }
 
-  function renderAdminForm() {
-    const grid = $("adminGrid"); grid.innerHTML="";
-    defaultGifts.forEach((gift,index)=>{
-      const slot=index+1, card=document.createElement("div"); card.className="admin-item";
-      const title=document.createElement("label"); title.textContent=`礼物模板 ${slot}`;
-      const emoji=document.createElement("input"); emoji.className="field"; emoji.dataset.field="emoji"; emoji.value=gift.emoji; emoji.placeholder="表情";
-      const name=document.createElement("input"); name.className="field"; name.dataset.field="name"; name.value=gift.name; name.placeholder="礼物名称";
-      const note=document.createElement("textarea"); note.className="field"; note.dataset.field="note"; note.value=gift.note; note.placeholder="提示文案";
-      const detail=document.createElement("textarea"); detail.className="field"; detail.dataset.field="detail"; detail.value=gift.detail; detail.placeholder="详细说明";
-      card.append(title,emoji,name,note,detail); card.dataset.slot=slot; grid.append(card);
+  // 验证管理员并加载最新礼物
+  async function authenticateAdmin(token) {
+    if (busy) return;
+
+    if (!/^[a-fA-F0-9]{64}$/.test(token)) {
+      toast("管理员密钥格式不正确");
+      return;
+    }
+
+    $("adminGrid").innerHTML = "";
+    $("adminTools").classList.add("hidden");
+    setBusy(true);
+
+    try {
+      const gifts = await fetchAdminGifts(token);
+
+      sessionStorage.setItem(
+        ADMIN_STORAGE_KEY, token
+      );
+
+      renderAdminForm(gifts);
+
+      $("adminLogin").classList.add("hidden");
+      $("adminTools").classList.remove("hidden");
+
+      toast("已读取云端最新礼物 ♡");
+
+    } catch (err) {
+      sessionStorage.removeItem(ADMIN_STORAGE_KEY);
+      $("adminLogin").classList.remove("hidden");
+      $("adminTools").classList.add("hidden");
+      toast("读取失败：" + err.message);
+
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // 读取表格中某份礼物的内容
+  function readAdminCard(card) {
+    const get = key =>
+      card.querySelector(
+        `[data-field="${key}"]`
+      ).value;
+
+    return {
+      emoji: get("emoji"),
+      name: get("name"),
+      note: get("note"),
+      detail: get("detail")
+    };
+  }
+
+  // 使用云端数据生成管理员表格
+  function renderAdminForm(gifts) {
+    const grid = $("adminGrid");
+    grid.innerHTML = "";
+
+    gifts.forEach(gift => {
+      const slot = Number(gift.slot);
+      const card = document.createElement("div");
+
+      card.className = "admin-item";
+      card.dataset.slot = slot;
+
+      const title = document.createElement("label");
+      title.textContent = `礼物模板 ${slot}`;
+
+      const emoji = document.createElement("input");
+      emoji.className = "field";
+      emoji.dataset.field = "emoji";
+      emoji.value = gift.emoji ?? "";
+      emoji.placeholder = "表情";
+
+      const name = document.createElement("input");
+      name.className = "field";
+      name.dataset.field = "name";
+      name.value = gift.name ?? "";
+      name.placeholder = "礼物名称";
+
+      const note = document.createElement("textarea");
+      note.className = "field";
+      note.dataset.field = "note";
+      note.value = gift.note ?? "";
+      note.placeholder = "提示文案";
+
+      const detail = document.createElement("textarea");
+      detail.className = "field";
+      detail.dataset.field = "detail";
+      detail.value = gift.detail ?? "";
+      detail.placeholder = "详细说明";
+
+      card.append(title, emoji, name, note, detail);
+
+      // 保存修改前的内容，用于判断是否发生变化
+      card.dataset.original = JSON.stringify(
+        readAdminCard(card)
+      );
+
+      grid.append(card);
     });
   }
 
+  // 保存发生修改的礼物
   async function saveAdminGifts() {
-    const token=sessionStorage.getItem(ADMIN_STORAGE_KEY);
-    if (!token) { toast("请先输入管理员密钥"); return; }
-    setBusy(true);
-    try {
-      const cards=[...$("adminGrid").children];
-      for (const card of cards) {
-        const get = key => card.querySelector(`[data-field="${key}"]`).value.trim();
-        await rpc("update_public_gift",{
-          p_admin_token:token,p_slot:Number(card.dataset.slot),
-          p_emoji:get("emoji"),p_name:get("name"),p_note:get("note"),p_detail:get("detail")
-        });
-      }
-      toast("七份礼物模板已保存 ♡");
-      await refreshQuietly();
-    } catch(err) { toast("保存失败："+err.message); }
-    finally { setBusy(false); }
-  }
+    if (busy) return;
 
+    const token = sessionStorage.getItem(
+      ADMIN_STORAGE_KEY
+    );
+
+    if (!token) {
+      toast("请先输入管理员密钥");
+      return;
+    }
+
+    const cards = [...$("adminGrid").children];
+
+    if (cards.length !== 7) {
+      toast("礼物数据未完整加载，禁止保存");
+      return;
+    }
+
+    const changes = cards.map(card => ({
+      card,
+      slot: Number(card.dataset.slot),
+      gift: readAdminCard(card)
+    })).filter(item =>
+      JSON.stringify(item.gift) !==
+      item.card.dataset.original
+    );
+
+    if (changes.length === 0) {
+      toast("没有需要保存的修改");
+      return;
+    }
+
+    if (changes.some(item => !item.gift.name.trim())) {
+      toast("礼物名称不能为空");
+      return;
+    }
+
+    setBusy(true);
+    let savedCount = 0;
+
+    try {
+      // 只提交实际修改过的礼物
+      for (const item of changes) {
+        await rpc("update_public_gift", {
+          p_admin_token: token,
+          p_slot: item.slot,
+          p_emoji: item.gift.emoji,
+          p_name: item.gift.name,
+          p_note: item.gift.note,
+          p_detail: item.gift.detail
+        });
+
+        item.card.dataset.original =
+          JSON.stringify(item.gift);
+
+        savedCount++;
+      }
+
+      // 保存后重新读取云端最新数据
+      const gifts = await fetchAdminGifts(token);
+      renderAdminForm(gifts);
+
+      await refreshQuietly();
+
+      toast(`成功保存 ${savedCount} 份礼物 ♡`);
+
+    } catch (err) {
+      toast(
+        `已确认保存 ${savedCount} 项，操作异常：` +
+        err.message +
+        "。请重新进入管理员确认云端数据。"
+      );
+
+    } finally {
+      setBusy(false);
+    }
+  }
+  
   async function resetCycle() {
     if (!confirm("确定现在开启全新的七日周期吗？本轮礼物将重新随机分配。")) return;
     const token=sessionStorage.getItem(ADMIN_STORAGE_KEY);
